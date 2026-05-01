@@ -1,0 +1,8 @@
+segmenter:
+  mode: "normal"
+  dictionary: "./lindera-cc-cedict"
+
+character_filters:
+  - kind: "unicode_normalize"
+    args:
+      kind: "nfkc"

@@ -1,0 +1,8 @@
+segmenter:
+  mode: "normal"
+  dictionary: "./lindera-ko-dic"
+
+character_filters:
+  - kind: "unicode_normalize"
+    args:
+      kind: "nfkc"

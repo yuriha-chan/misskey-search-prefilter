@@ -1,0 +1,26 @@
+segmenter:
+  mode: "normal"
+  dictionary: "./lindera-unidic"
+
+character_filters:
+  - kind: "unicode_normalize"
+    args:
+      kind: "nfkc"
+  - kind: "japanese_iteration_mark"
+    args:
+      normalize_kanji: true
+      normalize_kana: true
+
+token_filters:
+  - kind: "japanese_stop_tags"
+    args:
+      tags:
+        - "接続詞"
+        - "助詞"
+        - "助動詞"
+        - "記号"
+        - "その他,間投"
+        - "フィラー"
+  - kind: "remove_diacritical_mark"
+    args:
+      japanese: false
