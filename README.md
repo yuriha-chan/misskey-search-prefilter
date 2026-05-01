@@ -5,7 +5,8 @@ Misskey の検索を高速化するための転置インデックスサーバー
 
 # どう使うか
 Misskey の packages/backend/src/core/SearchService.ts を改造して、クエリに対して候補ノートのidを得るようにします。
-(see: https://github.com/yuriha-chan/misskey)
+(see: https://github.com/yuriha-chan/misskey/blob/57ffa3c15f3c53c4b282d820cda87627cb9c87da/packages/backend/src/core/SearchService.ts#L230 https://github.com/yuriha-chan/misskey/blob/57ffa3c15f3c53c4b282d820cda87627cb9c87da/packages/backend/src/core/SearchPrefilterService.ts)
+
 Dockerコンテナを起動し、index-serverを起動します。(このDockerfileでは自動的には起動しません）
 index-relay を使用して、ノートをインデックスに登録します。(監視して新たに登録することと、過去の投稿をまとめて登録することができます)
 
