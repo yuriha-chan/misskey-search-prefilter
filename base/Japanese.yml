@@ -1,7 +1,12 @@
 segmenter:
-  mode: "normal"
   dictionary: "./lindera-unidic"
-
+  user_dictionary: "./Japanese-userdic.csv"
+  mode:
+    decompose:
+      kanji_penalty_length_threshold: 3
+      kanji_penalty_length_penalty: 3000
+      other_penalty_length_threshold: 6
+      other_penalty_length_penalty: 7000
 character_filters:
   - kind: "unicode_normalize"
     args:
@@ -10,7 +15,6 @@ character_filters:
     args:
       normalize_kanji: true
       normalize_kana: true
-
 token_filters:
   - kind: "japanese_stop_tags"
     args:

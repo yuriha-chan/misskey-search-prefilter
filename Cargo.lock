@@ -1435,9 +1435,12 @@ dependencies = [
  "itertools 0.14.0",
  "lazy_static",
  "lindera",
+ "lindera-dictionary",
  "log",
  "regex",
+ "rkyv",
  "rocksdb",
+ "serde_json",
  "tokio",
  "tokio-postgres",
 ]
