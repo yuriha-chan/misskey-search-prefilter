@@ -1,71 +1,12 @@
-use regex::Regex;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use std::env;
-use std::time::Duration;
 use tokio::io::{AsyncWriteExt, AsyncReadExt};
 use tokio::net::TcpStream;
 use tokio::time::interval;
 use tokio_postgres::{Client, Config, NoTls, Row};
 use indicatif::{ProgressBar, ProgressStyle};
-
-pub fn transform(input: &str) -> String {
-    // Step 1: Process $[ ... ] blocks
-    let bracket_re = Regex::new(r"\$\[([^\[\]]*)\]").unwrap();
-    let after_brackets = bracket_re.replace_all(input, |caps: &regex::Captures| {
-        let inner = caps[1].trim();
-        if inner.is_empty() {
-            return String::new();
-        }
-
-        // Split into tokens by whitespace
-        let tokens: Vec<&str> = inner.split_whitespace().collect();
-        if tokens.is_empty() {
-            return String::new();
-        }
-
-        // First token may contain command and optional attributes (e.g., "position.x=2,y=3")
-        let first = tokens[0];
-        let (command, _attrs) = if let Some(dot_pos) = first.find('.') {
-            (first[..dot_pos].to_string(), Some(first[dot_pos + 1..].to_string()))
-        } else {
-            (first.to_string(), None)
-        };
-
-        // Remaining tokens are the text content
-        let text_tokens = &tokens[1..];
-
-        match command.as_str() {
-            "ruby" => {
-                if !text_tokens.is_empty() {
-                    text_tokens[0].to_string()
-                } else {
-                    String::new()
-                }
-            }
-            _ => text_tokens.join(" "),
-        }
-    });
-
-    // Step 2: Remove HTML tags (both opening and closing)
-    let tag_re = Regex::new(r"</?[a-zA-Z][^>]*>").unwrap();
-    let no_tags = tag_re.replace_all(&after_brackets, "");
-
-    // Step 3: Remove URLs
-    let url_re = Regex::new(r"https?://\S+").unwrap();
-    let no_urls = url_re.replace_all(&no_tags, "");
-
-    // Step 4: Remove shortcodes like :hoge:
-    let shortcode_re = Regex::new(r":[a-zA-Z_][a-zA-Z0-9_]*:").unwrap();
-    let no_shortcodes = shortcode_re.replace_all(&no_urls, "");
-
-    // Step 5: Normalize whitespace: collapse multiple spaces and trim
-    let normalized = no_shortcodes
-        .split_whitespace()
-        .collect::<Vec<&str>>()
-        .join(" ");
-
-    normalized
-}
+use rocksdb_inverted_index::tokenizer;
+use tokio::time::{timeout, Duration};
 
 /// PostgreSQL に接続する
 async fn connect_db(host: &str, port: u16, dbname: &str, user: &str, password: &str) -> Result<Client> {
@@ -95,9 +36,17 @@ async fn connect_socket(host: &str, port: u16) -> Result<TcpStream> {
 
 /// ソケットにデータを書き込み、サーバーからの "Ok\n" を読み取る
 async fn write_and_read_ok(socket: &mut TcpStream, data: &[u8]) -> Result<()> {
-    socket.write_all(data).await?;
+    timeout(Duration::from_secs(3), socket.write_all(data))
+        .await
+        .context("write timeout")?
+        .context("write failed")?;
+
     let mut buf = [0u8; 3];
-    let _ = socket.read_exact(&mut buf).await;
+    timeout(Duration::from_secs(3), socket.read_exact(&mut buf))
+        .await
+        .context("read timeout")?
+        .context("read failed")?;
+
     Ok(())
 }
 
@@ -127,7 +76,7 @@ async fn send_post(
     text: &str,
 ) -> Result<()> {
     for line in text.split('\n') {
-        let msg = format!("i {} {}\n", id, transform(line));
+        let msg = format!("i {} {}\n", id, tokenizer::clean_text(line));
         send_with_reconnect(socket, index_host, index_port, msg.as_bytes()).await?;
     }
     Ok(())
