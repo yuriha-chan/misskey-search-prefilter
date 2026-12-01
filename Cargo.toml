@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+bitmaptrie-storage = { git = "https://github.com/yuriha-chan/bitmaptrie-storage", rev = "0867b5dbb5c1bcba3cea522333fde10d532555b9" }
 rocksdb = "0.21"
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = "0.7.17"

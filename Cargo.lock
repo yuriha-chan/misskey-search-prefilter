@@ -124,6 +124,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmaptrie-storage"
+version = "0.1.0"
+source = "git+https://github.com/yuriha-chan/bitmaptrie-storage?rev=0867b5dbb5c1bcba3cea522333fde10d532555b9#0867b5dbb5c1bcba3cea522333fde10d532555b9"
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1429,6 +1434,7 @@ name = "rocksdb_inverted_index"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitmaptrie-storage",
  "data-encoding",
  "env_logger",
  "indicatif",
