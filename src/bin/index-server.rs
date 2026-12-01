@@ -1,6 +1,7 @@
 use rocksdb::{Direction, IteratorMode, Options, DB, ReadOptions};
 use std::sync::Arc;
 use std::collections::HashSet;
+use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -9,55 +10,51 @@ use rocksdb_inverted_index::language_detector;
 use rocksdb_inverted_index::tokenizer;
 use rocksdb_inverted_index::query;
 
+#[path = "index_server/bitmap_auxiliary.rs"]
+mod bitmap_auxiliary;
+
+use bitmap_auxiliary::{posting_id, posting_key, range_end, Auxiliary};
+
 #[derive(Clone)]
 struct InvertedIndex {
     unigram_store: Arc<DB>,
-    // bigram_store: Arc<DB>,
     index_store: Arc<DB>,
+    auxiliary: Arc<Auxiliary>,
+    bitmap_min_count: u64,
 }
 
 impl InvertedIndex {
-    fn new(base_path: &str) -> Self {
-        std::fs::create_dir_all(base_path).unwrap();
-
-        let index_dir = format!("{}/index", base_path);
-        let unigram_dir = format!("{}/unigrams", base_path);
-
+    fn new(base_path: &Path, bitmap_min_count: u64) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(base_path)?;
         let mut opts = Options::default();
         opts.create_if_missing(true);
 
-        let index_store = Arc::new(DB::open(&opts, index_dir).unwrap());
-        let unigram_store = Arc::new(DB::open(&opts, unigram_dir).unwrap());
+        let index_store = Arc::new(bitmap_auxiliary::open_primary(&base_path.join("index"))?);
+        let unigram_store = Arc::new(DB::open(&opts, base_path.join("unigrams"))?);
+        let auxiliary = Arc::new(Auxiliary::open(
+            Arc::clone(&index_store),
+            &base_path.join("bitmap"),
+            bitmap_min_count != 0,
+        )?);
 
-        Self {
-            unigram_store,
-            index_store,
-        }
+        Ok(Self { unigram_store, index_store, auxiliary, bitmap_min_count })
     }
 
-    fn index(&mut self, term: &str, id: u64) {
-        let mut key = Vec::with_capacity(term.len() + 8);
-        key.extend_from_slice(term.as_bytes());
-        key.extend_from_slice(&id.to_be_bytes());
-        match self.index_store.get(&key).unwrap() {
-            Some(_) => {
-            }
-            None => {
-                self.index_store.put(key, b"").unwrap();
-                _ = db_increment(&self.unigram_store, term.as_bytes());
+    fn index_note(&self, tokens: &[String], id: u64) -> anyhow::Result<()> {
+        for position in self.auxiliary.insert(tokens, id)? {
+            if let Err(err) = db_increment(&self.unigram_store, tokens[position].as_bytes()) {
+                log::error!("cannot update unigram frequency: {err}");
             }
         }
+        Ok(())
     }
 
     fn range_iter(&self, term: &str, start: u64, end: u64, forward: bool, limit: usize) -> Vec<u64> {
-        let mut start_key = Vec::with_capacity(term.len() + 8);
-        start_key.extend_from_slice(term.as_bytes());
-        start_key.extend_from_slice(&start.to_be_bytes());
-
-        let mut end_key = Vec::with_capacity(term.len() + 8);
-        end_key.extend_from_slice(term.as_bytes());
-        // ensure 56 bits
-        end_key.extend_from_slice(&(end << 8 >> 8).to_be_bytes());
+        if start >= end || limit == 0 {
+            return Vec::new();
+        }
+        let start_key = posting_key(term, start);
+        let end_key = posting_key(term, end);
 
         let mut ro = ReadOptions::default();
         ro.set_iterate_upper_bound(&*end_key);
@@ -70,13 +67,7 @@ impl InvertedIndex {
         };
         self.index_store.iterator_opt(mode, ro)
             .filter_map(|res| res.ok())
-            .filter_map(|(k, _v)| {
-                if k.len() < term.len() + 8 {
-                    return None;
-                }
-                let id_bytes: [u8; 8] = k[k.len()-8..].try_into().ok()?;
-                Some(u64::from_be_bytes(id_bytes))
-            })
+            .filter_map(|(key, _)| posting_id(term, &key))
             .take(limit)
             .collect()
     }
@@ -140,7 +131,7 @@ fn parse_range(s: &str) -> (u64, u64) {
     (start, end)
 }
 
-async fn handle_client(stream: TcpStream, mut index: InvertedIndex, detector: Arc<language_detector::LanguageDetector>) -> LinderaResult<()> {
+async fn handle_client(stream: TcpStream, index: InvertedIndex, detector: Arc<language_detector::LanguageDetector>) -> LinderaResult<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let mut line = String::new();
@@ -159,8 +150,11 @@ async fn handle_client(stream: TcpStream, mut index: InvertedIndex, detector: Ar
                     let text = parts[2..].join(" ");
 
                     let tokens = tokenizer::tokenize(&text, Arc::clone(&detector));
-                    for token in tokens.iter() {
-                        index.index(&token, id);
+                    if let Err(err) = index.index_note(&tokens, id) {
+                        log::error!("cannot index note {id}: {err:#}");
+                        writer.write_all(b"Er\n").await.unwrap();
+                        line.clear();
+                        continue;
                     }
                 }
                 writer.write_all(b"Ok\n").await.unwrap();
@@ -197,55 +191,76 @@ async fn handle_client(stream: TcpStream, mut index: InvertedIndex, detector: Ar
     Ok(())
 }
 
-fn min_freq_token<E>(atom: query::Atom, lookup: &impl Fn(&[u8]) -> Result<u64, E>, detector: Arc<language_detector::LanguageDetector>) -> (u64, String) {
-    let tokens = tokenizer::tokenize(&atom.key, detector);
-    let mut min_freq = u64::MAX;
-    let mut min_token = String::new();
-    for t in tokens {
-        if let Ok(f) = lookup(t.as_bytes()) {
-            if f < min_freq {
-                min_freq = f;
-                min_token = t.to_string();
-            }
+fn has_difference(query: &query::Query) -> bool {
+    match query {
+        query::Query::Diff(..) => true,
+        query::Query::Or(left, right) | query::Query::And(left, right) => {
+            has_difference(left) || has_difference(right)
         }
+        query::Query::Keyword(_) => false,
     }
-    (min_freq, min_token)
 }
 
 fn evaluate_query(index: &InvertedIndex, query_str: &str, detector: Arc<language_detector::LanguageDetector>, start: u64, end: u64, forward: bool, limit: usize) -> Vec<u64> {
+    let end = range_end(end);
+    if start >= end || limit == 0 {
+        return Vec::new();
+    }
     let mut parser = query::QueryParser::new(query_str);
     let ast = parser.parse_expr();
-
-    // convert to DNF
+    let mut can_use_bitmap = index.bitmap_min_count != 0 && !has_difference(&ast);
     let clauses = query::to_dnf(ast);
-    if clauses.is_empty() {
-        return vec![];
-    }
+    let mut fallback = HashSet::new();
+    let mut bitmap_clauses = Vec::with_capacity(clauses.len());
+    let mut frequencies = std::collections::HashMap::new();
 
-    // find most significant token for each DNF clause
-    let unigram_lookup = |bytes: &[u8]| db_get(&index.unigram_store, bytes);
-    let search_tokens: HashSet<_> = clauses.into_iter().map(|clause| {
-        let mut min_freq = u64::MAX;
-        let mut min_token = String::new();
+    for clause in clauses {
+        let mut rarest = (u64::MAX, String::new());
+        let mut tokens = Vec::new();
         for atom in clause.atoms {
-            let (f, t) = min_freq_token(atom, &unigram_lookup, detector.clone());
-            if f <= min_freq {
-                min_freq = f;
-                min_token = t.to_string();
+            let mut atom_rarest = (u64::MAX, String::new());
+            for token in tokenizer::tokenize(&atom.key, Arc::clone(&detector)) {
+                let freq = *frequencies.entry(token.clone()).or_insert_with(|| {
+                    db_get(&index.unigram_store, token.as_bytes()).ok()
+                });
+                if let Some(freq) = freq {
+                    if freq < atom_rarest.0 {
+                        atom_rarest = (freq, token.clone());
+                    }
+                }
+                tokens.push(token);
+            }
+            if atom_rarest.0 == u64::MAX {
+                can_use_bitmap = false;
+            }
+            if atom_rarest.0 <= rarest.0 {
+                rarest = atom_rarest;
             }
         }
-        min_token}).collect();
-
-    // get document IDs
-    let ids_streams: Vec<_> = search_tokens.into_iter().map(|token| {
-         index.range_iter(&token, start, end, forward, limit)
-    }).collect();
-
-    if ids_streams.is_empty() {
-        return vec![];
+        fallback.insert(rarest.1);
+        tokens.sort_unstable();
+        tokens.dedup();
+        if tokens.is_empty() {
+            can_use_bitmap = false;
+        }
+        bitmap_clauses.push(tokens);
     }
 
-    merge_and_take(&ids_streams, limit, forward)
+    if can_use_bitmap {
+        let eligible = frequencies.iter().filter_map(|(term, frequency)| {
+            frequency.filter(|&count| count >= index.bitmap_min_count).map(|_| term.as_str())
+        }).collect();
+        match index.auxiliary.search(&bitmap_clauses, &eligible, start, end, forward, limit) {
+            Ok(Some(ids)) => return ids,
+            Ok(None) => (),
+            Err(err) => log::error!("bitmap search failed, using RocksDB: {err:#}"),
+        }
+    }
+
+    let streams: Vec<_> = fallback.into_iter()
+        .map(|term| index.range_iter(&term, start, end, forward, limit))
+        .collect();
+    merge_and_take(&streams, limit, forward)
 }
 
 fn merge_and_take(streams: &[Vec<u64>], limit: usize, ascending: bool) -> Vec<u64> {
@@ -277,8 +292,14 @@ fn merge_and_take(streams: &[Vec<u64>], limit: usize, ascending: bool) -> Vec<u6
 
 #[tokio::main]
 async fn main() {
-    let base_path = "./data".to_string();
-    let index = InvertedIndex::new(&base_path);
+    env_logger::init();
+    let bitmap_min_count = match std::env::var("BITMAP_MIN_TERM_COUNT") {
+        Ok(value) => value.parse().expect("BITMAP_MIN_TERM_COUNT must be an unsigned integer"),
+        Err(std::env::VarError::NotPresent) => 100_000,
+        Err(err) => panic!("cannot read BITMAP_MIN_TERM_COUNT: {err}"),
+    };
+    let index = InvertedIndex::new(Path::new("./data"), bitmap_min_count)
+        .expect("cannot open search prefilter index");
 
     let listener = TcpListener::bind("0.0.0.0:8080").await.unwrap();
     let detector = Arc::new(language_detector::LanguageDetector::new());
