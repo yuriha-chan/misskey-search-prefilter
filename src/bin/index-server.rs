@@ -69,10 +69,10 @@ impl InvertedIndex {
                 return Ok(());
             }
 
-            // Record the postings and any incomplete markers in the same RocksDB batch.
-            if bitmap_update.mark_incomplete(&inserted, id, &mut rocksdb_batch)? {
+            // Persist any queued BitmapTrie writes with the RocksDB postings.
+            if bitmap_update.queue_bitmap_postings(&inserted, id, &mut rocksdb_batch)? {
                 self.index_store.write_opt(rocksdb_batch, &sync_writes())?;
-                bitmap_update.write_to_bitmap(id);
+                bitmap_update.write_to_bitmap();
             } else {
                 self.index_store.write(rocksdb_batch)?;
             }
