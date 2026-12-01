@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::env;
 use tokio::io::{AsyncWriteExt, AsyncReadExt};
 use tokio::net::TcpStream;
@@ -47,6 +47,7 @@ async fn write_and_read_ok(socket: &mut TcpStream, data: &[u8]) -> Result<()> {
         .context("read timeout")?
         .context("read failed")?;
 
+    ensure!(&buf == b"Ok\n", "index server did not acknowledge the write");
     Ok(())
 }
 
@@ -261,5 +262,32 @@ async fn main() -> Result<()> {
             );
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn resends_a_posting_when_the_index_server_rejects_it() -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let message = b"i 123 test\n";
+        let server = tokio::spawn(async move {
+            for reply in [b"Er\n", b"Ok\n"] {
+                let (mut connection, _) = listener.accept().await?;
+                let mut received = [0; 11];
+                connection.read_exact(&mut received).await?;
+                assert_eq!(&received, message);
+                connection.write_all(reply).await?;
+            }
+            Ok::<(), std::io::Error>(())
+        });
+        let mut socket = connect_socket("127.0.0.1", port).await?;
+        send_with_reconnect(&mut socket, "127.0.0.1", port, message).await?;
+        server.await??;
+        Ok(())
     }
 }

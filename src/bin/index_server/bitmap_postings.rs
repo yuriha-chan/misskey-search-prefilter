@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use bitmaptrie_storage::{Order, Storage};
 use rocksdb::{ColumnFamily, Direction, IteratorMode, WriteBatch, WriteOptions, DB};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 
@@ -11,7 +11,6 @@ use super::{posting_id, posting_key, POSTING_END_ID};
 pub(super) const BITMAP_STATE_CF: &str = "bitmap_state";
 const NEXT_SET: &[u8] = b"next";
 const TERM_PREFIX: u8 = b't';
-const PENDING_POSTING_PREFIX: u8 = b'p';
 const BUILD_BATCH: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -36,34 +35,28 @@ pub(super) struct BitmapPostings {
 
 struct Core {
     db: Arc<DB>,
+    path: PathBuf,
     storage: RwLock<Option<Storage>>,
     queued: Mutex<HashSet<String>>,
 }
 
 impl BitmapPostings {
     pub(super) fn open(db: Arc<DB>, path: &Path, enabled: bool) -> Result<Self> {
-        let storage = if !enabled {
-            None
-        } else if path.try_exists()? {
+        let storage = if path.try_exists()? {
             match Storage::open(path) {
-                Ok(mut storage) => match replay_pending_postings(&db, &mut storage) {
-                    Ok(()) => Some(storage),
-                    Err(err) => {
-                        log::error!("cannot replay bitmap postings, using RocksDB: {err:#}");
-                        None
-                    }
-                },
+                Ok(storage) => Some(storage),
                 Err(err) => {
                     log::error!("cannot open bitmap index, using RocksDB: {err}");
                     None
                 }
             }
+        } else if !enabled {
+            None
         } else {
             // A missing bitmap directory cannot certify any existing ready markers.
             let cf = db.cf_handle(BITMAP_STATE_CF).expect("bitmap state column family");
             let mut batch = WriteBatch::default();
             batch.delete_range_cf(cf, [TERM_PREFIX], [TERM_PREFIX + 1]);
-            batch.delete_range_cf(cf, [PENDING_POSTING_PREFIX], [PENDING_POSTING_PREFIX + 1]);
             batch.delete_cf(cf, NEXT_SET);
             db.write_opt(batch, &sync_writes())?;
             match Storage::create(path, u32::MAX) {
@@ -76,6 +69,7 @@ impl BitmapPostings {
         };
         let core = Arc::new(Core {
             db,
+            path: path.to_owned(),
             storage: RwLock::new(storage),
             queued: Mutex::new(HashSet::new()),
         });
@@ -98,7 +92,6 @@ impl BitmapPostings {
         BitmapPostingUpdate {
             core: &self.core,
             storage: self.core.storage.write().unwrap(),
-            postings: Vec::new(),
         }
     }
 
@@ -170,82 +163,36 @@ impl BitmapPostings {
 pub(super) struct BitmapPostingUpdate<'a> {
     core: &'a Core,
     storage: RwLockWriteGuard<'a, Option<Storage>>,
-    postings: Vec<(u32, u64)>,
 }
 
 impl BitmapPostingUpdate<'_> {
-    pub(super) fn queue_bitmap_postings(
-        &mut self,
-        terms: &[&str],
-        id: u64,
-        rocksdb_batch: &mut WriteBatch,
-    ) -> Result<bool> {
+    pub(super) fn write_to_bitmap(mut self, terms: &HashSet<&str>, id: u64) -> Result<()> {
         if id >= POSTING_END_ID {
-            return Ok(false);
+            return Ok(());
         }
-        let cf = self.core.cf();
+        let mut postings = Vec::new();
         for &term in terms {
             if let Some(state) = self.core.term(term)? {
-                let posting = (state.set, id);
-                rocksdb_batch.put_cf(cf, pending_posting_key(posting), []);
-                self.postings.push(posting);
+                postings.push((state.set, id));
             }
         }
-        Ok(!self.postings.is_empty())
-    }
+        if postings.is_empty() {
+            return Ok(());
+        }
 
-    pub(super) fn write_to_bitmap(mut self) {
-        let Some(bitmap) = self.storage.as_mut() else {
-            return;
-        };
-        if let Err(err) = apply_pending_postings(&self.core.db, bitmap, &self.postings) {
-            log::error!("cannot update bitmap index, using RocksDB: {err:#}");
+        // Make the primary postings durable before committing their copies.
+        self.core.db.flush_wal(true)?;
+        if self.storage.is_none() {
+            *self.storage = Some(Storage::open(&self.core.path).context("cannot reopen BitmapTrie")?);
+        }
+        let bitmap = self.storage.as_mut().unwrap();
+        if let Err(err) = bitmap.insert_batch(postings) {
+            // A failed commit can poison the handle. A resend will reopen it.
             *self.storage = None;
+            return Err(err).context("cannot write BitmapTrie postings");
         }
+        Ok(())
     }
-}
-
-fn apply_pending_postings(db: &DB, bitmap: &mut Storage, postings: &[(u32, u64)]) -> Result<()> {
-    if postings.is_empty() {
-        return Ok(());
-    }
-    bitmap.insert_batch(postings.iter().copied())?;
-    let cf = db.cf_handle(BITMAP_STATE_CF).expect("bitmap state column family");
-    let mut completed = WriteBatch::default();
-    for &posting in postings {
-        completed.delete_cf(cf, pending_posting_key(posting));
-    }
-    // Replaying an already applied posting is safe if the deletion is lost.
-    db.write(completed)?;
-    Ok(())
-}
-
-fn replay_pending_postings(db: &DB, bitmap: &mut Storage) -> Result<()> {
-    let cf = db.cf_handle(BITMAP_STATE_CF).expect("bitmap state column family");
-    let mut postings = Vec::new();
-    let start = [PENDING_POSTING_PREFIX];
-    for entry in db.iterator_cf(cf, IteratorMode::From(&start, Direction::Forward)) {
-        let (key, _) = entry?;
-        let Some(bytes) = key.strip_prefix(&start) else { break };
-        let [a, b, c, d, id @ ..] = bytes else {
-            return Err(anyhow!("invalid pending bitmap posting key"));
-        };
-        let set = u32::from_be_bytes([*a, *b, *c, *d]);
-        let id = u64::from_be_bytes(id.try_into().context("invalid pending bitmap posting ID")?);
-        postings.push((set, id));
-        if postings.len() == BUILD_BATCH {
-            apply_pending_postings(db, bitmap, &postings)?;
-            postings.clear();
-        }
-    }
-    apply_pending_postings(db, bitmap, &postings)
-}
-
-fn pending_posting_key((set, id): (u32, u64)) -> [u8; 13] {
-    let mut key = [PENDING_POSTING_PREFIX; 13];
-    key[1..5].copy_from_slice(&set.to_be_bytes());
-    key[5..].copy_from_slice(&id.to_be_bytes());
-    key
 }
 
 impl Core {
@@ -345,7 +292,7 @@ impl Core {
     }
 }
 
-pub(super) fn sync_writes() -> WriteOptions {
+fn sync_writes() -> WriteOptions {
     let mut options = WriteOptions::default();
     options.set_sync(true);
     options
@@ -463,48 +410,34 @@ mod tests {
     }
 
     #[test]
-    fn restart_replays_postings_without_changing_build_completion() -> Result<()> {
+    fn resend_repairs_a_posting_already_present_in_rocksdb() -> Result<()> {
         let dir = TestDir::new()?;
-        let path = dir.0.join("bitmap");
         let index = super::super::InvertedIndex::new(&dir.0, 100_000)?;
-        let db = Arc::clone(&index.index_store);
         let bitmap = &index.bitmap_postings;
-        index.index_note(&["a".into()], 7)?;
+        let tokens = ["a".into()];
+        index.index_note(&tokens, 7)?;
         assert!(bitmap.core.begin_build("a")?.is_some());
         assert!(!bitmap.core.term("a")?.unwrap().ready);
         bitmap.core.build("a")?;
         assert!(bitmap.core.term("a")?.unwrap().ready);
 
-        // Stop after the primary RocksDB commit and before applying to BitmapTrie.
-        let state = bitmap.core.term("a")?.unwrap();
-        let mut pending = WriteBatch::default();
-        pending.put(posting_key("a", 10), []);
-        let mut update = bitmap.begin_posting_update();
-        assert!(update.queue_bitmap_postings(&["a"], 10, &mut pending)?);
-        db.write_opt(pending, &sync_writes())?;
+        // Keep the file lock but remove the cached handle so reopening fails.
+        let locked = bitmap.core.storage.write().unwrap().take().unwrap();
+        assert!(index.index_note(&tokens, 10).is_err());
+        assert!(index.index_store.get(posting_key("a", 10))?.is_some());
         assert!(bitmap.core.term("a")?.unwrap().ready);
-        drop(update);
-        bitmap.core.storage.write().unwrap().take();
-        drop(index);
+        drop(locked);
 
-        let bitmap = BitmapPostings::open(Arc::clone(&db), &path, true)?;
-        assert!(bitmap.core.term("a")?.unwrap().ready);
-        assert!(db.get_cf(bitmap.core.cf(), pending_posting_key((state.set, 10)))?.is_none());
+        index.index_note(&tokens, 10)?;
+        index.index_note(&tokens, 10)?;
         let query = [vec!["a".into()]];
         let eligible = HashSet::from(["a"]);
         assert_eq!(
             bitmap.search(&query, &eligible, 0, POSTING_END_ID, false, 16)?,
             Some(vec![10, 7])
         );
-
-        bitmap.core.storage.write().unwrap().take();
-        drop(bitmap);
-        let bitmap = BitmapPostings::open(db, &path, true)?;
         assert!(bitmap.core.term("a")?.unwrap().ready);
-        assert_eq!(
-            bitmap.search(&query, &eligible, 0, POSTING_END_ID, false, 16)?,
-            Some(vec![10, 7])
-        );
+        assert_eq!(super::super::db_get(&index.unigram_store, b"a")?, 2);
         Ok(())
     }
 }
