@@ -126,7 +126,7 @@ dependencies = [
 [[package]]
 name = "bitmaptrie-storage"
 version = "0.1.0"
-source = "git+https://github.com/yuriha-chan/bitmaptrie-storage?rev=d671382fa73ce10a866d5dd6f05eb7efdec95efa#d671382fa73ce10a866d5dd6f05eb7efdec95efa"
+source = "git+https://github.com/yuriha-chan/bitmaptrie-storage?rev=0867b5dbb5c1bcba3cea522333fde10d532555b9#0867b5dbb5c1bcba3cea522333fde10d532555b9"
 
 [[package]]
 name = "bitflags"

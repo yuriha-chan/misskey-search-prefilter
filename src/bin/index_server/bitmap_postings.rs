@@ -1,13 +1,14 @@
 use anyhow::{anyhow, Context, Result};
 use bitmaptrie_storage::{Order, Storage};
-use rocksdb::{ColumnFamily, Direction, IteratorMode, Options, WriteBatch, WriteOptions, DB};
+use rocksdb::{ColumnFamily, Direction, IteratorMode, WriteBatch, WriteOptions, DB};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 
-pub(super) const STATE_CF: &str = "bitmap_state";
-pub(super) const END_ID: u64 = (1 << 56) - 1;
+use super::{posting_id, posting_key, POSTING_END_ID};
+
+pub(super) const BITMAP_STATE_CF: &str = "bitmap_state";
 const NEXT_SET: &[u8] = b"next";
 const TERM_PREFIX: u8 = b't';
 const BUILD_BATCH: usize = 4096;
@@ -27,7 +28,7 @@ impl TermState {
     }
 }
 
-pub(super) struct Auxiliary {
+pub(super) struct BitmapPostings {
     core: Arc<Core>,
     jobs: SyncSender<String>,
 }
@@ -38,7 +39,7 @@ struct Core {
     queued: Mutex<HashSet<String>>,
 }
 
-impl Auxiliary {
+impl BitmapPostings {
     pub(super) fn open(db: Arc<DB>, path: &Path, enabled: bool) -> Result<Self> {
         let storage = if !enabled {
             None
@@ -52,7 +53,7 @@ impl Auxiliary {
             }
         } else {
             // A missing bitmap directory cannot certify any existing ready markers.
-            let cf = db.cf_handle(STATE_CF).expect("bitmap state column family");
+            let cf = db.cf_handle(BITMAP_STATE_CF).expect("bitmap state column family");
             let mut batch = WriteBatch::default();
             batch.delete_range_cf(cf, [TERM_PREFIX], [TERM_PREFIX + 1]);
             batch.delete_cf(cf, NEXT_SET);
@@ -85,7 +86,7 @@ impl Auxiliary {
         Ok(Self { core, jobs })
     }
 
-    pub(super) fn insert(&self, tokens: &[String], id: u64) -> Result<Vec<usize>> {
+    pub(super) fn write_postings(&self, tokens: &[String], id: u64) -> Result<Vec<usize>> {
         let mut storage = self.core.storage.write().unwrap();
         let cf = self.core.cf();
         let mut seen = HashSet::new();
@@ -102,7 +103,7 @@ impl Auxiliary {
             }
             postings.put(key, []);
             inserted.push(i);
-            if id < END_ID {
+            if id < POSTING_END_ID {
                 if let Some(state) = self.core.term(term)? {
                     if state.ready {
                         postings.put_cf(
@@ -196,10 +197,10 @@ impl Auxiliary {
         };
         let mut result = vec![0; limit];
         let n = match indexed.as_slice() {
-            [sets] if sets.len() == 2 && start == 0 && end == END_ID => {
+            [sets] if sets.len() == 2 && start == 0 && end == POSTING_END_ID => {
                 bitmap.intersection(sets[0], sets[1], order, &mut result)?
             }
-            _ if start == 0 && end == END_ID => bitmap.search_dnf(&indexed, order, &mut result)?,
+            _ if start == 0 && end == POSTING_END_ID => bitmap.search_dnf(&indexed, order, &mut result)?,
             _ => bitmap.search_dnf_in_range(&indexed, start..=end - 1, order, &mut result)?,
         };
         result.truncate(n);
@@ -217,7 +218,7 @@ impl Auxiliary {
 impl Core {
     fn cf(&self) -> &ColumnFamily {
         self.db
-            .cf_handle(STATE_CF)
+            .cf_handle(BITMAP_STATE_CF)
             .expect("bitmap state column family")
     }
 
@@ -278,7 +279,7 @@ impl Core {
                 break;
             }
             if let Some(id) = posting_id(term, &key) {
-                if id < END_ID {
+                if id < POSTING_END_ID {
                     postings.push((set, id));
                     if postings.len() == BUILD_BATCH {
                         self.copy(&postings)?;
@@ -323,36 +324,20 @@ fn state_key(term: &str) -> Vec<u8> {
     key
 }
 
-pub(super) fn posting_key(term: &str, id: u64) -> Vec<u8> {
-    let mut key = Vec::with_capacity(term.len() + 8);
-    key.extend_from_slice(term.as_bytes());
-    key.extend_from_slice(&id.to_be_bytes());
-    key
-}
-
-pub(super) fn posting_id(term: &str, key: &[u8]) -> Option<u64> {
-    let suffix = key.strip_prefix(term.as_bytes())?;
-    Some(u64::from_be_bytes(suffix.try_into().ok()?))
-}
-
-/// Preserve the server's 56-bit exclusive upper bound.
-pub(super) fn range_end(end: u64) -> u64 {
-    end & END_ID
-}
-
-pub(super) fn open_primary(path: &Path) -> Result<DB, rocksdb::Error> {
-    let mut options = Options::default();
-    options.create_if_missing(true);
-    options.create_missing_column_families(true);
-    DB::open_cf(&options, path, [STATE_CF])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rocksdb::Options;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn open_posting_store(path: &Path) -> Result<DB, rocksdb::Error> {
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        options.create_missing_column_families(true);
+        DB::open_cf(&options, path, [BITMAP_STATE_CF])
+    }
 
     struct TestDir(PathBuf);
 
@@ -360,7 +345,7 @@ mod tests {
         fn new() -> Result<Self> {
             let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
             let path =
-                std::env::temp_dir().join(format!("bitmap-aux-{}-{timestamp}", std::process::id()));
+                std::env::temp_dir().join(format!("bitmap-postings-{}-{timestamp}", std::process::id()));
             fs::create_dir(&path)?;
             Ok(Self(path))
         }
@@ -375,39 +360,39 @@ mod tests {
     #[test]
     fn complete_terms_support_native_and_and_dnf_with_bounds() -> Result<()> {
         let dir = TestDir::new()?;
-        let db = Arc::new(open_primary(&dir.0.join("index"))?);
-        let aux = Auxiliary::open(Arc::clone(&db), &dir.0.join("bitmap"), true)?;
+        let db = Arc::new(open_posting_store(&dir.0.join("index"))?);
+        let bitmap = BitmapPostings::open(Arc::clone(&db), &dir.0.join("bitmap"), true)?;
         for (tokens, key) in [(&["a", "b"][..], 7), (&["a"][..], 8), (&["c"][..], 9)] {
-            aux.insert(
+            bitmap.write_postings(
                 &tokens.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
                 key,
             )?;
         }
 
         for term in ["a", "b", "c"] {
-            aux.core.build(term)?;
+            bitmap.core.build(term)?;
         }
         let and = [vec!["a".into(), "b".into()]];
         let only_a_eligible = HashSet::from(["a"]);
         assert_eq!(
-            aux.search(&and, &only_a_eligible, 0, END_ID, false, 16)?,
+            bitmap.search(&and, &only_a_eligible, 0, POSTING_END_ID, false, 16)?,
             None
         );
         let all_eligible = HashSet::from(["a", "b", "c"]);
         assert_eq!(
-            aux.search(&and, &all_eligible, 0, END_ID, false, 16)?,
+            bitmap.search(&and, &all_eligible, 0, POSTING_END_ID, false, 16)?,
             Some(vec![7])
         );
 
-        aux.insert(&["a".into(), "b".into()], 10)?;
-        assert!(aux.core.term("a")?.unwrap().ready);
+        bitmap.write_postings(&["a".into(), "b".into()], 10)?;
+        assert!(bitmap.core.term("a")?.unwrap().ready);
         let dnf = [and[0].clone(), vec!["c".into()]];
         assert_eq!(
-            aux.search(&dnf, &all_eligible, 7, 10, false, 1)?,
+            bitmap.search(&dnf, &all_eligible, 7, 10, false, 1)?,
             Some(vec![9])
         );
         assert_eq!(
-            aux.search(&dnf, &all_eligible, 7, 11, true, 3)?,
+            bitmap.search(&dnf, &all_eligible, 7, 11, true, 3)?,
             Some(vec![7, 9, 10])
         );
         Ok(())
@@ -422,20 +407,21 @@ mod tests {
             db.put(posting_key("a", 7), [])?;
             db.put(posting_key("ab", 8), [])?;
         }
-        let db = Arc::new(open_primary(&db_path)?);
-        let aux = Auxiliary::open(db, &dir.0.join("bitmap"), true)?;
+        let index = super::super::InvertedIndex::new(&dir.0, 100_000)?;
+        assert!(index.index_store.get(posting_key("a", 7))?.is_some());
+        let bitmap = &index.bitmap_postings;
         let query = [vec!["a".into()]];
         assert_eq!(
-            aux.search(&query, &HashSet::new(), 0, END_ID, false, 16)?,
+            bitmap.search(&query, &HashSet::new(), 0, POSTING_END_ID, false, 16)?,
             None
         );
-        assert!(aux.core.term("a")?.is_none());
+        assert!(bitmap.core.term("a")?.is_none());
 
         let eligible = HashSet::from(["a"]);
-        assert_eq!(aux.search(&query, &eligible, 0, END_ID, false, 16)?, None);
+        assert_eq!(bitmap.search(&query, &eligible, 0, POSTING_END_ID, false, 16)?, None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            if let Some(ids) = aux.search(&query, &eligible, 0, END_ID, false, 16)? {
+            if let Some(ids) = bitmap.search(&query, &eligible, 0, POSTING_END_ID, false, 16)? {
                 assert_eq!(ids, [7]);
                 return Ok(());
             }
@@ -450,18 +436,18 @@ mod tests {
     #[test]
     fn interrupted_posting_update_is_rebuilt_before_ready() -> Result<()> {
         let dir = TestDir::new()?;
-        let db = Arc::new(open_primary(&dir.0.join("index"))?);
+        let db = Arc::new(open_posting_store(&dir.0.join("index"))?);
         let path = dir.0.join("bitmap");
-        let aux = Auxiliary::open(Arc::clone(&db), &path, true)?;
-        aux.insert(&["a".into()], 7)?;
-        aux.core.build("a")?;
+        let bitmap = BitmapPostings::open(Arc::clone(&db), &path, true)?;
+        bitmap.write_postings(&["a".into()], 7)?;
+        bitmap.core.build("a")?;
 
         // Simulate termination immediately after the primary WAL was written.
-        let state = aux.core.term("a")?.unwrap();
+        let state = bitmap.core.term("a")?.unwrap();
         let mut pending = WriteBatch::default();
         pending.put(posting_key("a", 10), []);
         pending.put_cf(
-            aux.core.cf(),
+            bitmap.core.cf(),
             state_key("a"),
             TermState {
                 ready: false,
@@ -471,28 +457,28 @@ mod tests {
         );
         db.write_opt(pending, &sync_writes())?;
         // Release the bitmap explicitly before the detached worker exits.
-        aux.core.storage.write().unwrap().take();
-        drop(aux);
+        bitmap.core.storage.write().unwrap().take();
+        drop(bitmap);
 
-        let aux = Auxiliary::open(Arc::clone(&db), &path, true)?;
-        assert!(!aux.core.term("a")?.unwrap().ready);
+        let bitmap = BitmapPostings::open(Arc::clone(&db), &path, true)?;
+        assert!(!bitmap.core.term("a")?.unwrap().ready);
         let query = [vec!["a".into()]];
         let eligible = HashSet::from(["a"]);
         // Suppress the automatic job so the fallback and rebuild can be checked separately.
-        aux.core.queued.lock().unwrap().insert("a".into());
-        assert_eq!(aux.search(&query, &eligible, 0, END_ID, false, 16)?, None);
-        aux.core.build("a")?;
+        bitmap.core.queued.lock().unwrap().insert("a".into());
+        assert_eq!(bitmap.search(&query, &eligible, 0, POSTING_END_ID, false, 16)?, None);
+        bitmap.core.build("a")?;
         assert_eq!(
-            aux.search(&query, &eligible, 0, END_ID, false, 16)?,
+            bitmap.search(&query, &eligible, 0, POSTING_END_ID, false, 16)?,
             Some(vec![10, 7])
         );
 
-        aux.core.storage.write().unwrap().take();
-        drop(aux);
-        let aux = Auxiliary::open(db, &path, true)?;
-        assert!(aux.core.term("a")?.unwrap().ready);
+        bitmap.core.storage.write().unwrap().take();
+        drop(bitmap);
+        let bitmap = BitmapPostings::open(db, &path, true)?;
+        assert!(bitmap.core.term("a")?.unwrap().ready);
         assert_eq!(
-            aux.search(&query, &eligible, 0, END_ID, false, 16)?,
+            bitmap.search(&query, &eligible, 0, POSTING_END_ID, false, 16)?,
             Some(vec![10, 7])
         );
         Ok(())
