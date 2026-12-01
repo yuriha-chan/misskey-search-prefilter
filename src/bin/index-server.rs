@@ -13,6 +13,10 @@ use rocksdb_inverted_index::query;
 #[path = "index_server/bitmap_postings.rs"]
 mod bitmap_postings;
 
+#[cfg(test)]
+#[path = "index_server/test_support.rs"]
+mod test_support;
+
 use bitmap_postings::{BitmapPostings, BITMAP_STATE_CF};
 
 const POSTING_END_ID: u64 = (1 << 56) - 1;
@@ -420,7 +424,57 @@ fn merge_and_take(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDir;
+    use anyhow::Result;
     use std::cell::Cell;
+
+    #[test]
+    fn rocksdb_or_merge_respects_ranges_and_deduplicates_in_both_orders() -> Result<()> {
+        let dir = TestDir::new()?;
+        let index = InvertedIndex::new(&dir.0, 0)?;
+        for (term, ids) in [("a", &[1, 3, 5, 8][..]), ("b", &[2, 3, 6, 9]), ("ab", &[4])] {
+            for &id in ids {
+                index.index_store.put(posting_key(term, id), [])?;
+            }
+        }
+
+        for (ascending, expected) in [(true, [3, 5]), (false, [6, 5])] {
+            let mut streams = ["a", "b", "missing"].map(|term| index.range_iter(term, 3, 8, ascending));
+            assert_eq!(merge_and_take(&mut streams, 2, ascending, |_, _| true), expected);
+        }
+        let mut streams = ["a", "b"].map(|term| index.range_iter(term, 3, 8, false));
+        assert_eq!(merge_and_take(&mut streams, 10, false, |_, _| true), [6, 5, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn rocksdb_and_filters_each_clause_before_the_or_limit() -> Result<()> {
+        let dir = TestDir::new()?;
+        let index = InvertedIndex::new(&dir.0, 0)?;
+        for (term, ids) in [
+            ("a", &[1, 4, 5, 7, 9][..]),
+            ("b", &[2, 4, 6, 8, 9]),
+            ("x", &[5, 7]),
+            ("y", &[2, 4, 6, 9]),
+            ("z", &[1, 5]),
+        ] {
+            for &id in ids {
+                index.index_store.put(posting_key(term, id), [])?;
+            }
+        }
+        let clauses = [
+            vec![vec!["a".into()], vec!["x".into()]],
+            vec![vec!["b".into(), "y".into()]],
+            vec![vec!["a".into()], vec!["z".into()]],
+        ];
+        let mut lookup = |token: &str| Some(if matches!(token, "a" | "b") { 1 } else { 10 });
+        let search = search_rocksdb;
+        assert_eq!(search(&index, &clauses[..2], &mut lookup, 1, 10, true, 2), [2, 4]);
+        assert_eq!(search(&index, &clauses[..2], &mut lookup, 1, 10, false, 3), [9, 7, 6]);
+        assert_eq!(search(&index, &clauses[..1], &mut lookup, 1, 10, true, 2), [5, 7]);
+        assert_eq!(search(&index, &clauses, &mut lookup, 1, 10, true, 8), [1, 2, 4, 5, 6, 7, 9]);
+        Ok(())
+    }
 
     #[test]
     fn merge_advances_only_the_selected_stream_until_the_limit() {

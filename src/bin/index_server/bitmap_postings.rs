@@ -307,75 +307,7 @@ fn state_key(term: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new() -> Result<Self> {
-            let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-            let path =
-                std::env::temp_dir().join(format!("bitmap-postings-{}-{timestamp}", std::process::id()));
-            fs::create_dir(&path)?;
-            Ok(Self(path))
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn rocksdb_or_merge_respects_ranges_and_deduplicates_in_both_orders() -> Result<()> {
-        let dir = TestDir::new()?;
-        let index = super::super::InvertedIndex::new(&dir.0, 0)?;
-        for (term, ids) in [("a", &[1, 3, 5, 8][..]), ("b", &[2, 3, 6, 9]), ("ab", &[4])] {
-            for &id in ids {
-                index.index_store.put(posting_key(term, id), [])?;
-            }
-        }
-
-        for (ascending, expected) in [(true, [3, 5]), (false, [6, 5])] {
-            let mut streams = ["a", "b", "missing"].map(|term| index.range_iter(term, 3, 8, ascending));
-            assert_eq!(super::super::merge_and_take(&mut streams, 2, ascending, |_, _| true), expected);
-        }
-        let mut streams = ["a", "b"].map(|term| index.range_iter(term, 3, 8, false));
-        assert_eq!(super::super::merge_and_take(&mut streams, 10, false, |_, _| true), [6, 5, 3]);
-        Ok(())
-    }
-
-    #[test]
-    fn rocksdb_and_filters_each_clause_before_the_or_limit() -> Result<()> {
-        let dir = TestDir::new()?;
-        let index = super::super::InvertedIndex::new(&dir.0, 0)?;
-        for (term, ids) in [
-            ("a", &[1, 4, 5, 7, 9][..]),
-            ("b", &[2, 4, 6, 8, 9]),
-            ("x", &[5, 7]),
-            ("y", &[2, 4, 6, 9]),
-            ("z", &[1, 5]),
-        ] {
-            for &id in ids {
-                index.index_store.put(posting_key(term, id), [])?;
-            }
-        }
-        let clauses = [
-            vec![vec!["a".into()], vec!["x".into()]],
-            vec![vec!["b".into(), "y".into()]],
-            vec![vec!["a".into()], vec!["z".into()]],
-        ];
-        let mut lookup = |token: &str| Some(if matches!(token, "a" | "b") { 1 } else { 10 });
-        let search = super::super::search_rocksdb;
-        assert_eq!(search(&index, &clauses[..2], &mut lookup, 1, 10, true, 2), [2, 4]);
-        assert_eq!(search(&index, &clauses[..2], &mut lookup, 1, 10, false, 3), [9, 7, 6]);
-        assert_eq!(search(&index, &clauses[..1], &mut lookup, 1, 10, true, 2), [5, 7]);
-        assert_eq!(search(&index, &clauses, &mut lookup, 1, 10, true, 8), [1, 2, 4, 5, 6, 7, 9]);
-        Ok(())
-    }
+    use crate::test_support::TestDir;
 
     #[test]
     fn complete_terms_support_native_and_and_dnf_with_bounds() -> Result<()> {
