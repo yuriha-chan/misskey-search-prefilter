@@ -1,4 +1,4 @@
-use rocksdb::{Direction, IteratorMode, Options, DB, ReadOptions};
+use rocksdb::{Direction, IteratorMode, Options, DB, ReadOptions, WriteBatch};
 use std::sync::Arc;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -13,7 +13,7 @@ use rocksdb_inverted_index::query;
 #[path = "index_server/bitmap_postings.rs"]
 mod bitmap_postings;
 
-use bitmap_postings::{BitmapPostings, BITMAP_STATE_CF};
+use bitmap_postings::{sync_writes, BitmapPostings, BITMAP_STATE_CF};
 
 const POSTING_END_ID: u64 = (1 << 56) - 1;
 
@@ -50,8 +50,35 @@ impl InvertedIndex {
     }
 
     fn index_note(&self, tokens: &[String], id: u64) -> anyhow::Result<()> {
-        for position in self.bitmap_postings.write_postings(tokens, id)? {
-            if let Err(err) = db_increment(&self.unigram_store, tokens[position].as_bytes()) {
+        let mut inserted = Vec::new();
+        {
+            let mut bitmap_update = self.bitmap_postings.begin_posting_update();
+            let mut rocksdb_batch = WriteBatch::default();
+            let mut seen = HashSet::new();
+            for term in tokens.iter().map(String::as_str) {
+                if !seen.insert(term) {
+                    continue;
+                }
+                let key = posting_key(term, id);
+                if self.index_store.get(&key)?.is_none() {
+                    rocksdb_batch.put(key, []);
+                    inserted.push(term);
+                }
+            }
+            if inserted.is_empty() {
+                return Ok(());
+            }
+
+            // Record the postings and any incomplete markers in the same RocksDB batch.
+            if bitmap_update.mark_incomplete(&inserted, id, &mut rocksdb_batch)? {
+                self.index_store.write_opt(rocksdb_batch, &sync_writes())?;
+                bitmap_update.write_to_bitmap(id);
+            } else {
+                self.index_store.write(rocksdb_batch)?;
+            }
+        }
+        for term in inserted {
+            if let Err(err) = db_increment(&self.unigram_store, term.as_bytes()) {
                 log::error!("cannot update unigram frequency: {err}");
             }
         }

@@ -4,7 +4,7 @@ use rocksdb::{ColumnFamily, Direction, IteratorMode, WriteBatch, WriteOptions, D
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 
 use super::{posting_id, posting_key, POSTING_END_ID};
 
@@ -86,70 +86,12 @@ impl BitmapPostings {
         Ok(Self { core, jobs })
     }
 
-    pub(super) fn write_postings(&self, tokens: &[String], id: u64) -> Result<Vec<usize>> {
-        let mut storage = self.core.storage.write().unwrap();
-        let cf = self.core.cf();
-        let mut seen = HashSet::new();
-        let mut inserted = Vec::new();
-        let mut postings = WriteBatch::default();
-        let mut affected = Vec::new();
-        for (i, term) in tokens.iter().enumerate() {
-            if !seen.insert(term) {
-                continue;
-            }
-            let key = posting_key(term, id);
-            if self.core.db.get(&key)?.is_some() {
-                continue;
-            }
-            postings.put(key, []);
-            inserted.push(i);
-            if id < POSTING_END_ID {
-                if let Some(state) = self.core.term(term)? {
-                    if state.ready {
-                        postings.put_cf(
-                            cf,
-                            state_key(term),
-                            TermState {
-                                ready: false,
-                                ..state
-                            }
-                            .bytes(),
-                        );
-                    }
-                    affected.push((term, state));
-                }
-            }
+    pub(super) fn begin_posting_update(&self) -> BitmapPostingUpdate<'_> {
+        BitmapPostingUpdate {
+            core: &self.core,
+            storage: self.core.storage.write().unwrap(),
+            affected: Vec::new(),
         }
-        if inserted.is_empty() {
-            return Ok(inserted);
-        }
-        if affected.is_empty() {
-            self.core.db.write(postings)?;
-            return Ok(inserted);
-        }
-
-        // In one durable RocksDB batch, record the documents and revoke readiness.
-        // A crash before restoring readiness causes a full, idempotent backfill.
-        self.core.db.write_opt(postings, &sync_writes())?;
-        let Some(bitmap) = storage.as_mut() else {
-            return Ok(inserted);
-        };
-        if let Err(err) = bitmap.insert_batch(affected.iter().map(|(_, state)| (state.set, id))) {
-            log::error!("cannot update bitmap index, using RocksDB: {err}");
-            *storage = None;
-            return Ok(inserted);
-        }
-
-        let mut completed = WriteBatch::default();
-        for (term, state) in affected.into_iter().filter(|(_, state)| state.ready) {
-            completed.put_cf(cf, state_key(term), state.bytes());
-        }
-        if !completed.is_empty() {
-            if let Err(err) = self.core.db.write_opt(completed, &sync_writes()) {
-                log::error!("cannot restore bitmap readiness: {err}");
-            }
-        }
-        Ok(inserted)
     }
 
     pub(super) fn search(
@@ -211,6 +153,63 @@ impl BitmapPostings {
         let mut queued = self.core.queued.lock().unwrap();
         if queued.insert(term.to_owned()) && self.jobs.try_send(term.to_owned()).is_err() {
             queued.remove(term);
+        }
+    }
+}
+
+/// Holds the same write lock across the RocksDB commit and the BitmapTrie
+/// update, excluding BitmapTrie searches and backfill completion.
+pub(super) struct BitmapPostingUpdate<'a> {
+    core: &'a Core,
+    storage: RwLockWriteGuard<'a, Option<Storage>>,
+    affected: Vec<(&'a str, TermState)>,
+}
+
+impl<'a> BitmapPostingUpdate<'a> {
+    pub(super) fn mark_incomplete(
+        &mut self,
+        terms: &[&'a str],
+        id: u64,
+        rocksdb_batch: &mut WriteBatch,
+    ) -> Result<bool> {
+        if id >= POSTING_END_ID {
+            return Ok(false);
+        }
+        let cf = self.core.cf();
+        for &term in terms {
+            if let Some(state) = self.core.term(term)? {
+                if state.ready {
+                    rocksdb_batch.put_cf(
+                        cf,
+                        state_key(term),
+                        TermState { ready: false, ..state }.bytes(),
+                    );
+                }
+                self.affected.push((term, state));
+            }
+        }
+        Ok(!self.affected.is_empty())
+    }
+
+    pub(super) fn write_to_bitmap(mut self, id: u64) {
+        let Some(bitmap) = self.storage.as_mut() else {
+            return;
+        };
+        if let Err(err) = bitmap.insert_batch(self.affected.iter().map(|(_, state)| (state.set, id))) {
+            log::error!("cannot update bitmap index, using RocksDB: {err}");
+            *self.storage = None;
+            return;
+        }
+
+        let cf = self.core.cf();
+        let mut completed = WriteBatch::default();
+        for (term, state) in self.affected.into_iter().filter(|(_, state)| state.ready) {
+            completed.put_cf(cf, state_key(term), state.bytes());
+        }
+        if !completed.is_empty() {
+            if let Err(err) = self.core.db.write_opt(completed, &sync_writes()) {
+                log::error!("cannot restore bitmap readiness: {err}");
+            }
         }
     }
 }
@@ -312,7 +311,7 @@ impl Core {
     }
 }
 
-fn sync_writes() -> WriteOptions {
+pub(super) fn sync_writes() -> WriteOptions {
     let mut options = WriteOptions::default();
     options.set_sync(true);
     options
@@ -327,17 +326,9 @@ fn state_key(term: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rocksdb::Options;
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn open_posting_store(path: &Path) -> Result<DB, rocksdb::Error> {
-        let mut options = Options::default();
-        options.create_if_missing(true);
-        options.create_missing_column_families(true);
-        DB::open_cf(&options, path, [BITMAP_STATE_CF])
-    }
 
     struct TestDir(PathBuf);
 
@@ -360,10 +351,10 @@ mod tests {
     #[test]
     fn complete_terms_support_native_and_and_dnf_with_bounds() -> Result<()> {
         let dir = TestDir::new()?;
-        let db = Arc::new(open_posting_store(&dir.0.join("index"))?);
-        let bitmap = BitmapPostings::open(Arc::clone(&db), &dir.0.join("bitmap"), true)?;
+        let index = super::super::InvertedIndex::new(&dir.0, 100_000)?;
+        let bitmap = &index.bitmap_postings;
         for (tokens, key) in [(&["a", "b"][..], 7), (&["a"][..], 8), (&["c"][..], 9)] {
-            bitmap.write_postings(
+            index.index_note(
                 &tokens.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
                 key,
             )?;
@@ -384,8 +375,12 @@ mod tests {
             Some(vec![7])
         );
 
-        bitmap.write_postings(&["a".into(), "b".into()], 10)?;
+        index.index_note(&["a".into(), "b".into(), "untracked".into()], 10)?;
+        for term in ["a", "b", "untracked"] {
+            assert!(index.index_store.get(posting_key(term, 10))?.is_some());
+        }
         assert!(bitmap.core.term("a")?.unwrap().ready);
+        assert!(bitmap.core.term("untracked")?.is_none());
         let dnf = [and[0].clone(), vec!["c".into()]];
         assert_eq!(
             bitmap.search(&dnf, &all_eligible, 7, 10, false, 1)?,
@@ -436,10 +431,11 @@ mod tests {
     #[test]
     fn interrupted_posting_update_is_rebuilt_before_ready() -> Result<()> {
         let dir = TestDir::new()?;
-        let db = Arc::new(open_posting_store(&dir.0.join("index"))?);
         let path = dir.0.join("bitmap");
-        let bitmap = BitmapPostings::open(Arc::clone(&db), &path, true)?;
-        bitmap.write_postings(&["a".into()], 7)?;
+        let index = super::super::InvertedIndex::new(&dir.0, 100_000)?;
+        let db = Arc::clone(&index.index_store);
+        let bitmap = &index.bitmap_postings;
+        index.index_note(&["a".into()], 7)?;
         bitmap.core.build("a")?;
 
         // Simulate termination immediately after the primary WAL was written.
@@ -458,7 +454,7 @@ mod tests {
         db.write_opt(pending, &sync_writes())?;
         // Release the bitmap explicitly before the detached worker exits.
         bitmap.core.storage.write().unwrap().take();
-        drop(bitmap);
+        drop(index);
 
         let bitmap = BitmapPostings::open(Arc::clone(&db), &path, true)?;
         assert!(!bitmap.core.term("a")?.unwrap().ready);
