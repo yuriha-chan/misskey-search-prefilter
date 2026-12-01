@@ -64,6 +64,16 @@ impl InvertedIndex {
         bitmap_update.write_to_bitmap(&terms, id)
     }
 
+    fn contains_posting(&self, term: &str, id: u64) -> bool {
+        match self.index_store.get_pinned(posting_key(term, id)) {
+            Ok(posting) => posting.is_some(),
+            Err(err) => {
+                log::error!("cannot check RocksDB posting for {term:?}: {err}");
+                false
+            }
+        }
+    }
+
     fn range_iter<'a>(
         &'a self,
         term: &'a str,
@@ -321,37 +331,65 @@ fn evaluate_query(
         }
     }
 
-    // RocksDB: select the rarest token for each DNF clause.
-    let search_tokens: HashSet<_> = clauses.iter().map(|clause| {
+    search_rocksdb(index, &clauses, &mut lookup, start, end, forward, limit)
+}
+
+fn search_rocksdb(
+    index: &InvertedIndex,
+    clauses: &[Vec<Vec<String>>],
+    lookup: &mut impl FnMut(&str) -> Option<u64>,
+    start: u64,
+    end: u64,
+    forward: bool,
+    limit: usize,
+) -> Vec<u64> {
+    // Clauses with the same rarest token can share one posting iterator.
+    let mut filters_by_token: HashMap<String, Vec<Vec<&str>>> = HashMap::new();
+    for clause in clauses {
         let mut min_freq = u64::MAX;
         let mut min_token = String::new();
         for tokens in clause {
-            let (freq, token) = min_freq_token(tokens, &mut lookup);
+            let (freq, token) = min_freq_token(tokens, lookup);
             if freq <= min_freq {
                 min_freq = freq;
                 min_token = token;
             }
         }
-        min_token
-    }).collect();
+        if min_token.is_empty() {
+            continue;
+        }
+        let mut required: Vec<_> = clause.iter().flatten()
+            .map(String::as_str)
+            .filter(|&token| token != min_token)
+            .collect();
+        required.sort_unstable();
+        required.dedup();
+        filters_by_token.entry(min_token).or_default().push(required);
+    }
 
-    let mut streams: Vec<_> = search_tokens.iter()
-        .map(|token| index.range_iter(token, start, end, forward))
+    let candidates: Vec<_> = filters_by_token.iter().collect();
+    let mut streams: Vec<_> = candidates.iter()
+        .map(|(token, _)| index.range_iter(token, start, end, forward))
         .collect();
-    merge_and_take(&mut streams, limit, forward)
+    merge_and_take(&mut streams, limit, forward, |stream, id| {
+        candidates[stream].1.iter().any(|clause| {
+            clause.iter().all(|term| index.contains_posting(term, id))
+        })
+    })
 }
 
-/// Merges sorted posting streams with distinct IDs within each stream.
+/// Merges sorted candidate streams and returns up to `limit` distinct passing IDs.
 fn merge_and_take(
     streams: &mut [impl Iterator<Item = u64>],
     limit: usize,
     ascending: bool,
+    mut passes: impl FnMut(usize, u64) -> bool,
 ) -> Vec<u64> {
     if limit == 0 {
         return Vec::new();
     }
     if let [stream] = streams {
-        return stream.take(limit).collect();
+        return stream.filter(|&id| passes(0, id)).take(limit).collect();
     }
 
     // BinaryHeap is a max heap. Invert the ID for ascending queries.
@@ -365,7 +403,7 @@ fn merge_and_take(
 
     let mut result = Vec::new();
     while let Some((_, index, id)) = heads.pop() {
-        if result.last() != Some(&id) {
+        if result.last() != Some(&id) && passes(index, id) {
             result.push(id);
             if result.len() == limit {
                 break;
@@ -393,10 +431,25 @@ mod tests {
             postings[index].iter().copied().inspect(move |_| read.set(read.get() + 1))
         });
 
-        assert!(merge_and_take(&mut streams, 0, true).is_empty());
+        assert!(merge_and_take(&mut streams, 0, true, |_, _| true).is_empty());
         assert_eq!([reads[0].get(), reads[1].get()], [0, 0]);
-        assert_eq!(merge_and_take(&mut streams, 2, true), [1, 2]);
+        assert_eq!(merge_and_take(&mut streams, 2, true, |_, _| true), [1, 2]);
         assert_eq!([reads[0].get(), reads[1].get()], [2, 1]);
+    }
+
+    #[test]
+    fn merge_reselects_after_rejection_and_only_counts_passing_ids() {
+        let mut streams = [[1, 4, 7].into_iter(), [2, 4, 6].into_iter()];
+        let mut checked = Vec::new();
+        let ids = merge_and_take(&mut streams, 2, true, |index, id| {
+            checked.push((index, id));
+            (index, id) == (1, 2) || (index, id) == (0, 4)
+        });
+        assert_eq!(ids, [2, 4]);
+        assert_eq!(checked, [(0, 1), (1, 2), (1, 4), (0, 4)]);
+
+        let mut single = [[1, 2, 3, 4].into_iter()];
+        assert_eq!(merge_and_take(&mut single, 2, true, |_, id| id % 2 == 0), [2, 4]);
     }
 }
 

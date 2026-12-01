@@ -341,10 +341,39 @@ mod tests {
 
         for (ascending, expected) in [(true, [3, 5]), (false, [6, 5])] {
             let mut streams = ["a", "b", "missing"].map(|term| index.range_iter(term, 3, 8, ascending));
-            assert_eq!(super::super::merge_and_take(&mut streams, 2, ascending), expected);
+            assert_eq!(super::super::merge_and_take(&mut streams, 2, ascending, |_, _| true), expected);
         }
         let mut streams = ["a", "b"].map(|term| index.range_iter(term, 3, 8, false));
-        assert_eq!(super::super::merge_and_take(&mut streams, 10, false), [6, 5, 3]);
+        assert_eq!(super::super::merge_and_take(&mut streams, 10, false, |_, _| true), [6, 5, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn rocksdb_and_filters_each_clause_before_the_or_limit() -> Result<()> {
+        let dir = TestDir::new()?;
+        let index = super::super::InvertedIndex::new(&dir.0, 0)?;
+        for (term, ids) in [
+            ("a", &[1, 4, 5, 7, 9][..]),
+            ("b", &[2, 4, 6, 8, 9]),
+            ("x", &[5, 7]),
+            ("y", &[2, 4, 6, 9]),
+            ("z", &[1, 5]),
+        ] {
+            for &id in ids {
+                index.index_store.put(posting_key(term, id), [])?;
+            }
+        }
+        let clauses = [
+            vec![vec!["a".into()], vec!["x".into()]],
+            vec![vec!["b".into(), "y".into()]],
+            vec![vec!["a".into()], vec!["z".into()]],
+        ];
+        let mut lookup = |token: &str| Some(if matches!(token, "a" | "b") { 1 } else { 10 });
+        let search = super::super::search_rocksdb;
+        assert_eq!(search(&index, &clauses[..2], &mut lookup, 1, 10, true, 2), [2, 4]);
+        assert_eq!(search(&index, &clauses[..2], &mut lookup, 1, 10, false, 3), [9, 7, 6]);
+        assert_eq!(search(&index, &clauses[..1], &mut lookup, 1, 10, true, 2), [5, 7]);
+        assert_eq!(search(&index, &clauses, &mut lookup, 1, 10, true, 8), [1, 2, 4, 5, 6, 7, 9]);
         Ok(())
     }
 
