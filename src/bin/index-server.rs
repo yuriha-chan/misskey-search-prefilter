@@ -1,6 +1,6 @@
-use rocksdb::{Direction, IteratorMode, Options, DB, ReadOptions};
+use rocksdb::{Options, DB, ReadOptions};
 use std::sync::Arc;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -64,27 +64,45 @@ impl InvertedIndex {
         bitmap_update.write_to_bitmap(&terms, id)
     }
 
-    fn range_iter(&self, term: &str, start: u64, end: u64, forward: bool, limit: usize) -> Vec<u64> {
-        if start >= end || limit == 0 {
-            return Vec::new();
-        }
+    fn range_iter<'a>(
+        &'a self,
+        term: &'a str,
+        start: u64,
+        end: u64,
+        forward: bool,
+    ) -> impl Iterator<Item = u64> + 'a {
+        debug_assert!(start < end);
         let start_key = posting_key(term, start);
         let end_key = posting_key(term, end);
+        let mut options = ReadOptions::default();
+        options.set_iterate_lower_bound(start_key.as_slice());
+        options.set_iterate_upper_bound(end_key);
 
-        let mut ro = ReadOptions::default();
-        ro.set_iterate_upper_bound(&*end_key);
-        ro.set_iterate_lower_bound(&*start_key);
-
-        let mode = if forward {
-            IteratorMode::From(&*start_key, Direction::Forward)
+        let mut postings = self.index_store.raw_iterator_opt(options);
+        if forward {
+            postings.seek(&start_key);
         } else {
-            IteratorMode::From(&*end_key, Direction::Reverse)
-        };
-        self.index_store.iterator_opt(mode, ro)
-            .filter_map(|res| res.ok())
-            .filter_map(|(key, _)| posting_id(term, &key))
-            .take(limit)
-            .collect()
+            postings.seek_for_prev(posting_key(term, end - 1));
+        }
+
+        // Leave the RocksDB cursor on the returned key until the caller asks
+        // for another ID. The merge can stop without advancing that cursor.
+        let mut advance = false;
+        std::iter::from_fn(move || loop {
+            if advance {
+                if forward {
+                    postings.next();
+                } else {
+                    postings.prev();
+                }
+            }
+            let key = postings.key()?;
+            advance = true;
+            if let Some(id) = posting_id(term, key) {
+                return Some(id);
+            }
+        })
+        .fuse()
     }
 }
 
@@ -317,37 +335,69 @@ fn evaluate_query(
         min_token
     }).collect();
 
-    let ids_streams: Vec<_> = search_tokens.into_iter()
-        .map(|token| index.range_iter(&token, start, end, forward, limit))
+    let mut streams: Vec<_> = search_tokens.iter()
+        .map(|token| index.range_iter(token, start, end, forward))
         .collect();
-    merge_and_take(&ids_streams, limit, forward)
+    merge_and_take(&mut streams, limit, forward)
 }
 
-fn merge_and_take(streams: &[Vec<u64>], limit: usize, ascending: bool) -> Vec<u64> {
-    let k = streams.len();
-    if k == 0 {
-        return vec![];
+/// Merges sorted posting streams with distinct IDs within each stream.
+fn merge_and_take(
+    streams: &mut [impl Iterator<Item = u64>],
+    limit: usize,
+    ascending: bool,
+) -> Vec<u64> {
+    if limit == 0 {
+        return Vec::new();
     }
-    let mut indices = vec![0; k]; // 各ストリームの現在位置
-    let mut result = Vec::with_capacity(limit);
-    let mut last_id: Option<u64> = None;
+    if let [stream] = streams {
+        return stream.take(limit).collect();
+    }
 
-    loop {
-        let heads = streams.iter().enumerate().filter(|(i, stream)| indices[*i] < stream.len()).map(|(i, stream)| (i, stream[indices[i]]));
-        if let Some((stream_idx, selected)) = if ascending { heads.min_by_key(|(_, val)| *val) } else { heads.max_by_key(|(_, val)| *val) } {
-            if Some(selected) != last_id {
-                result.push(selected);
-                last_id = Some(selected);
-                if result.len() == limit {
-                    break;
-                }
+    // BinaryHeap is a max heap. Invert the ID for ascending queries.
+    let priority = |id: u64| if ascending { !id } else { id };
+    let mut heads = BinaryHeap::with_capacity(streams.len());
+    for (index, stream) in streams.iter_mut().enumerate() {
+        if let Some(id) = stream.next() {
+            heads.push((priority(id), index, id));
+        }
+    }
+
+    let mut result = Vec::new();
+    while let Some((_, index, id)) = heads.pop() {
+        if result.last() != Some(&id) {
+            result.push(id);
+            if result.len() == limit {
+                break;
             }
-            indices[stream_idx] += 1;
-        } else {
-            break; // ストリームを使い切った
-        };
+        }
+
+        if let Some(next) = streams[index].next() {
+            heads.push((priority(next), index, next));
+        }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn merge_advances_only_the_selected_stream_until_the_limit() {
+        let reads = [Cell::new(0), Cell::new(0)];
+        let postings = [[1, 2, 3, 4], [100, 101, 102, 103]];
+        let mut streams = std::array::from_fn::<_, 2, _>(|index| {
+            let read = &reads[index];
+            postings[index].iter().copied().inspect(move |_| read.set(read.get() + 1))
+        });
+
+        assert!(merge_and_take(&mut streams, 0, true).is_empty());
+        assert_eq!([reads[0].get(), reads[1].get()], [0, 0]);
+        assert_eq!(merge_and_take(&mut streams, 2, true), [1, 2]);
+        assert_eq!([reads[0].get(), reads[1].get()], [2, 1]);
+    }
 }
 
 #[tokio::main]

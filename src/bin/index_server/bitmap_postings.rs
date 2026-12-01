@@ -330,6 +330,25 @@ mod tests {
     }
 
     #[test]
+    fn rocksdb_or_merge_respects_ranges_and_deduplicates_in_both_orders() -> Result<()> {
+        let dir = TestDir::new()?;
+        let index = super::super::InvertedIndex::new(&dir.0, 0)?;
+        for (term, ids) in [("a", &[1, 3, 5, 8][..]), ("b", &[2, 3, 6, 9]), ("ab", &[4])] {
+            for &id in ids {
+                index.index_store.put(posting_key(term, id), [])?;
+            }
+        }
+
+        for (ascending, expected) in [(true, [3, 5]), (false, [6, 5])] {
+            let mut streams = ["a", "b", "missing"].map(|term| index.range_iter(term, 3, 8, ascending));
+            assert_eq!(super::super::merge_and_take(&mut streams, 2, ascending), expected);
+        }
+        let mut streams = ["a", "b"].map(|term| index.range_iter(term, 3, 8, false));
+        assert_eq!(super::super::merge_and_take(&mut streams, 10, false), [6, 5, 3]);
+        Ok(())
+    }
+
+    #[test]
     fn complete_terms_support_native_and_and_dnf_with_bounds() -> Result<()> {
         let dir = TestDir::new()?;
         let index = super::super::InvertedIndex::new(&dir.0, 100_000)?;
