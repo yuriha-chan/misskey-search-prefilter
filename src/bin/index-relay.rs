@@ -62,7 +62,7 @@ async fn send_with_reconnect(
         log::warn!("Send failed: {}. Trying to reconnect...", e);
         *socket = connect_socket(host, port).await?;
         write_and_read_ok(socket, data).await
-            .context("Reconnected but still failed to send")?;
+            .context("Post resend failed after reconnecting")?;
         log::info!("Reconnected and resent message");
     }
     Ok(())

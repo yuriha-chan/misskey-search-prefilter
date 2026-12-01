@@ -35,8 +35,8 @@ impl InvertedIndex {
         opts.create_if_missing(true);
         let unigram_store = Arc::new(DB::open(&opts, unigram_dir)?);
 
-        // The default column family still holds the original RocksDB postings.
-        // BitmapTrie build completion has its own column family.
+        // Store RocksDB postings in the default column family and BitmapTrie
+        // build status in the bitmap_state column family.
         opts.create_missing_column_families(true);
         let index_store = Arc::new(DB::open_cf(&opts, index_dir, [BITMAP_STATE_CF])?);
         let bitmap_postings = Arc::new(BitmapPostings::open(
@@ -60,7 +60,7 @@ impl InvertedIndex {
                 }
             }
         }
-        // A resend may already be in RocksDB and still need the BitmapTrie write.
+        // Retry BitmapTrie writes for terms whose postings already exist in RocksDB.
         bitmap_update.write_to_bitmap(&terms, id)
     }
 
@@ -261,8 +261,8 @@ fn evaluate_query(
     let mut parser = query::QueryParser::new(query_str);
     let ast = parser.parse_expr();
     let supports_bitmap = index.bitmap_min_count != 0 && !has_difference(&ast);
-    // Keep token groups per atom so the RocksDB fallback can select the same
-    // rarest token as before without tokenizing the expression a second time.
+    // Preserve atom boundaries for frequency tie-breaking in the RocksDB path.
+    // Both search paths use these token groups.
     let clauses: Vec<Vec<Vec<String>>> = query::to_dnf(ast)
         .into_iter()
         .map(|clause| {
