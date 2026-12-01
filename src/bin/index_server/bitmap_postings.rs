@@ -307,27 +307,7 @@ fn state_key(term: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new() -> Result<Self> {
-            let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-            let path =
-                std::env::temp_dir().join(format!("bitmap-postings-{}-{timestamp}", std::process::id()));
-            fs::create_dir(&path)?;
-            Ok(Self(path))
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_support::TestDir;
 
     #[test]
     fn complete_terms_support_native_and_and_dnf_with_bounds() -> Result<()> {
